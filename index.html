@@ -3,55 +3,189 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Prueba Botón Volumen -> Tap Pantalla</title>
+  <title>Escáner Nativo Chrome (QR, Barras y Texto)</title>
   <style>
     body {
-      margin: 0; font-family: sans-serif; background: #111; color: #fff;
-      display: flex; flex-direction: column; height: 100vh; text-align: center;
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 600px;
+      margin: 0 auto;
+      padding: 16px;
+      background: #121212;
+      color: #f0f0f0;
     }
-    .info {
-      flex: 1; display: flex; flex-direction: column;
-      justify-content: center; align-items: center; padding: 20px;
+    .video-container {
+      position: relative;
+      width: 100%;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #000;
     }
-    #contador { font-size: 4rem; font-weight: bold; color: #00ff88; margin: 10px 0; }
-    #estado { font-size: 1.3rem; color: #ccc; }
-    
-    /* Botón gigante que ocupa toda la mitad inferior */
-    #btn-disparo {
-      height: 50vh; width: 100%; border: none;
-      background: #0066cc; color: #fff; font-size: 1.8rem; font-weight: bold;
-      cursor: pointer; touch-action: manipulation;
+    video {
+      width: 100%;
+      display: block;
     }
-    #btn-disparo.activo { background: #e67e22; }
+    canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .status {
+      display: flex;
+      gap: 10px;
+      margin: 12px 0;
+      font-size: 0.9rem;
+    }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 20px;
+      font-weight: bold;
+    }
+    .ok { background: #1b5e20; color: #a5d6a7; }
+    .err { background: #b71c1c; color: #ffcdd2; }
+    .results {
+      background: #1e1e1e;
+      padding: 15px;
+      border-radius: 10px;
+      margin-top: 12px;
+    }
+    h3 { margin-top: 0; color: #90caf9; }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #2c2c2c;
+      padding: 10px;
+      border-radius: 6px;
+      margin: 6px 0 0 0;
+    }
   </style>
 </head>
 <body>
 
-  <div class="info">
-    <div id="estado">EN ESPERA</div>
-    <div id="contador">0</div>
-    <div>Pulsaciones recibidas</div>
+  <h2>Escáner Nativo (Shape Detection API)</h2>
+
+  <div class="status">
+    <span id="status-barcode" class="badge">BarcodeDetector: verificando...</span>
+    <span id="status-text" class="badge">TextDetector: verificando...</span>
   </div>
 
-  <button id="btn-disparo">DISPARADOR</button>
+  <div class="video-container">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div class="results">
+    <h3>Código QR / Barras detectado:</h3>
+    <pre id="barcode-output">Apunta la cámara a un código...</pre>
+
+    <h3 style="margin-top: 16px;">Texto reconocido (OCR):</h3>
+    <pre id="text-output">Apunta la cámara a un texto...</pre>
+  </div>
 
   <script>
-    const btn = document.getElementById('btn-disparo');
-    const contador = document.getElementById('contador');
-    const estado = document.getElementById('estado');
-    let cuenta = 0;
-    let encendido = false;
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('overlay');
+    const ctx = canvas.getContext('2d');
 
-    btn.addEventListener('click', () => {
-      cuenta++;
-      encendido = !encendido;
+    const statusBarcode = document.getElementById('status-barcode');
+    const statusText = document.getElementById('status-text');
+    const barcodeOutput = document.getElementById('barcode-output');
+    const textOutput = document.getElementById('text-output');
 
-      contador.innerText = cuenta;
-      estado.innerText = encendido ? "ACTIVADO (Naranja)" : "EN ESPERA (Azul)";
-      btn.classList.toggle('activo', encendido);
+    let barcodeDetector = null;
+    let textDetector = null;
 
-      if (navigator.vibrate) navigator.vibrate(80);
-    });
+    // 1. Verificar soporte de APIs nativas
+    async function initDetectors() {
+      if ('BarcodeDetector' in window) {
+        barcodeDetector = new BarcodeDetector();
+        statusBarcode.textContent = 'BarcodeDetector: Activo';
+        statusBarcode.classList.add('ok');
+      } else {
+        statusBarcode.textContent = 'BarcodeDetector: No soportado';
+        statusBarcode.classList.add('err');
+      }
+
+      if ('TextDetector' in window) {
+        // Soporta tanto TextDetector.create() (nuevo) como new TextDetector() (clásico)
+        textDetector = typeof TextDetector.create === 'function'
+          ? await TextDetector.create()
+          : new TextDetector();
+        statusText.textContent = 'TextDetector: Activo';
+        statusText.classList.add('ok');
+      } else {
+        statusText.textContent = 'TextDetector: Activa flag experimental';
+        statusText.classList.add('err');
+      }
+    }
+
+    // 2. Iniciar cámara trasera
+    async function startCamera() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' },
+          audio: false
+        });
+        video.srcObject = stream;
+        video.onloadedmetadata = () => {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          detectLoop();
+        };
+      } catch (err) {
+        alert('Error al acceder a la cámara: ' + err.message);
+      }
+    }
+
+    // 3. Bucle de detección en tiempo real
+    async function detectLoop() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Detección de QR y Códigos de Barras
+      if (barcodeDetector) {
+        try {
+          const barcodes = await barcodeDetector.detect(video);
+          if (barcodes.length > 0) {
+            barcodeOutput.textContent = barcodes
+              .map(b => `[${b.format}] ${b.rawValue}`)
+              .join('\n');
+
+            barcodes.forEach(b => drawBox(b.boundingBox, '#00e676'));
+          }
+        } catch (e) { /* Ignorar fotogramas vacíos */ }
+      }
+
+      // Detección de Texto (OCR)
+      if (textDetector) {
+        try {
+          const texts = await textDetector.detect(video);
+          if (texts.length > 0) {
+            textOutput.textContent = texts
+              .map(t => t.rawValue)
+              .join(' ');
+
+            texts.forEach(t => drawBox(t.boundingBox, '#29b6f6'));
+          }
+        } catch (e) { /* Ignorar fotogramas vacíos */ }
+      }
+
+      // Pausar brevemente (150ms) para no saturar la CPU/batería
+      setTimeout(() => requestAnimationFrame(detectLoop), 150);
+    }
+
+    // 4. Dibujar recuadros sobre el video
+    function drawBox(box, color) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(box.x, box.y, box.width, box.height);
+    }
+
+    (async () => {
+      await initDetectors();
+      await startCamera();
+    })();
   </script>
 </body>
 </html>
